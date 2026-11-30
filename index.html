@@ -228,9 +228,16 @@
     max-width:calc(100vw - 24px);
   }
 
-  /* TEMPORARY -- debug log, see matching HTML comment. Safe to delete later. */
+  /* On-screen debug log -- was dev-only scaffolding with no way to actually open it on a
+     phone (nothing ever cleared its `hidden` attribute); now toggled from Settings so it's
+     possible to read on a device with no cable/Web Inspector hookup. position:absolute rather
+     than fixed for the same reason as #dock above (see its comment) -- same bottom-of-screen
+     region, same potential iOS rotation hit-test bug, even though the only interaction this
+     panel needs is scrolling. pointer-events was none (it sat in front of gameplay, had to let
+     touches pass through) -- now auto, since it's only ever reachable when actually shown, and
+     needs to be scrollable once it is. */
   #dbgPanel{
-    position:fixed;
+    position:absolute;
     left:8px; right:8px;
     bottom:calc(max(16px, env(safe-area-inset-bottom,0px)) + 92px);
     max-height:96px;
@@ -244,7 +251,7 @@
     border-radius:4px;
     padding:4px 6px;
     white-space:pre-wrap;
-    pointer-events:none;
+    pointer-events:auto;
     z-index:50;
   }
 </style>
@@ -260,9 +267,10 @@
 
 <div id="hint">hold=push/pull · swipe=steer · 3×tap=burst · 2-finger=stretch/pinch · 5s=reveal</div>
 
-<!-- TEMPORARY debug log -- shows every mic/speech event with a timestamp, kept on
-     screen (not overwritten like the status bar) so it can just be screenshotted.
-     Safe to remove once iOS speech/mic is sorted out. -->
+<!-- On-screen debug log -- shows every mic/speech event with a timestamp, kept on screen
+     (not overwritten like the status bar) so it can just be screenshotted. Toggled from the
+     Settings panel (see #dbgToggleBtn) -- it used to be permanently hidden with no way to
+     actually open it on a phone. -->
 <div id="dbgPanel" hidden></div>
 
 <div id="settingsPanel" hidden>
@@ -275,6 +283,10 @@
   <label for="dbFirebaseUrlInput">Dragon Ball relay (Firebase URL)</label>
   <input id="dbFirebaseUrlInput" type="text" placeholder="https://your-project-default-rtdb.firebaseio.com" autocomplete="off" spellcheck="false">
   <div class="hint">Already set to a working default, so you don't need to touch this. Only use this field to point your OWN copy of this file at a different Firebase project.</div>
+  <div class="hint">Voice replies sometimes stay silent on iPhone with no visible error -- turn this on, try again, then screenshot or copy what shows up so it can be looked at.</div>
+  <div class="row">
+    <button id="dbgToggleBtn">Show debug log</button>
+  </div>
   <div class="row">
     <button id="settingsSave">Save</button>
     <button id="settingsClose">Close</button>
@@ -598,7 +610,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v49';
+const DUEL_BUILD = 'v50';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
@@ -2987,6 +2999,11 @@ document.getElementById('settingsClose').addEventListener('pointerdown', (e)=>{ 
 document.getElementById('settingsSave').addEventListener('pointerdown', (e)=>{
   e.stopPropagation(); saveSettings(); settingsPanel.hidden = true;
   setStatus('live', 'settings saved');
+});
+document.getElementById('dbgToggleBtn').addEventListener('pointerdown', (e)=>{
+  e.stopPropagation();
+  dbgEl.hidden = !dbgEl.hidden;
+  e.currentTarget.textContent = dbgEl.hidden ? 'Show debug log' : 'Hide debug log';
 });
 ['msgInput','apiKey','modelId'].forEach(id=>{
   document.getElementById(id).addEventListener('pointerdown', e=>e.stopPropagation());
