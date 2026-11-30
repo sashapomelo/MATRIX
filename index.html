@@ -81,7 +81,16 @@
 
   /* ---------- bottom dock ---------- */
   #dock{
-    position:fixed;
+    /* position:absolute rather than fixed -- this is the actual, better-targeted fix for the
+       iPhone landscape-back-to-portrait bug: position:fixed elements have a documented iOS
+       Safari bug where their hit-test region can go stale after exactly this kind of viewport
+       round-trip (painted in the right place, but touches land on whatever's underneath
+       instead) -- the two reflow/rebuild tricks tried before this didn't touch that root cause,
+       they just tried to coax a repaint. position:absolute isn't pinned to the viewport the same
+       way fixed is, so it isn't subject to that bug at all. Safe here specifically because body
+       is height:100%/overflow:hidden (see its rule above) -- there's no scrolling in this app, so
+       "bottom of the document" and "bottom of the viewport" are always the same point. */
+    position:absolute;
     left:0; right:0;
     bottom:max(16px, env(safe-area-inset-bottom,0px));
     display:flex;
@@ -589,7 +598,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v48';
+const DUEL_BUILD = 'v49';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
