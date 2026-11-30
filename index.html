@@ -372,16 +372,35 @@ function resize(){
   if (typeof duelServeReady !== 'undefined' && duelServeReady && fireball && !duelHeld){
     fireball.x = W/2; fireball.y = H/2;
   }
+  duelKickDockReflow();
 }
 window.addEventListener('resize', resize);
+// iOS Safari has a known, separate bug (distinct from the stale-innerWidth/Height issue the
+// delayed resize() call below already covers): a position:fixed element's actual hit-testing
+// rect -- not just its painted position -- can go stale after an orientation round-trip, so
+// taps land nowhere even though the element is drawn in the right spot. Reading offsetHeight
+// forces a synchronous layout flush, and briefly nudging a transform forces WebKit to rebuild
+// this element's compositing layer from scratch, which is the standard workaround for this exact
+// class of bug. Harmless to run on every resize, not just rotations.
+function duelKickDockReflow(){
+  const dock = document.getElementById('dock');
+  if (!dock) return;
+  void dock.offsetHeight;
+  dock.style.transform = 'translateZ(0)';
+  requestAnimationFrame(()=>{ dock.style.transform = ''; });
+}
 // iOS Safari sometimes fires 'resize' (and 'orientationchange') with a still-transitional
 // innerWidth/innerHeight the instant the device finishes rotating -- before its own address-bar/
 // chrome animation has actually settled -- which is a documented cause of fixed-position UI
 // (like the bottom dock here) ending up laid out against a stale viewport size until something
 // else nudges a reflow. This doesn't change anything about the resize() logic itself, just gives
-// it one more corrective pass a moment later once the chrome has actually finished moving, purely
-// additive on top of the existing immediate call above.
-window.addEventListener('orientationchange', ()=>{ setTimeout(resize, 400); });
+// it a few more corrective passes at staggered delays once the chrome has actually finished
+// moving, purely additive on top of the existing immediate call above. Multiple delays (rather
+// than the single one tried before, which didn't fully fix this) cover more of the range of how
+// long that chrome animation can actually take.
+window.addEventListener('orientationchange', ()=>{
+  [50, 300, 600, 1000].forEach(ms => setTimeout(resize, ms));
+});
 
 /* ======================================================================
    GLYPH ALPHABET -- half-width katakana + digits, the classic rain set
@@ -565,7 +584,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v46';
+const DUEL_BUILD = 'v47';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
