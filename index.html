@@ -610,7 +610,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v50';
+const DUEL_BUILD = 'v51';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
@@ -3145,15 +3145,26 @@ function speakReply(text){
       // device without a cable/Web Inspector hookup. Surfaces real engine
       // errors (not-allowed, synthesis-failed, audio-busy, etc.) and whether
       // the browser ever reports starting/finishing the utterance at all.
-      u.onstart = ()=>{ dbgLog('utterance onstart fired'); setStatus('live', 'speech: started'); };
+      // `settled` + the watchdog below are the actual fix: the on-device logs showed
+      // every speak() call synchronously returning with speaking=false/pending=false
+      // (expected -- that's just an async race, not a failure) but NEVER followed by
+      // onstart, onend, OR onerror on the calls that produced no audio -- i.e. iOS can
+      // drop an utterance on the floor without ever telling us. Since the only release
+      // of the audio session back to the mic was wired into onend (and, before this fix,
+      // nothing else), a silently-dropped utterance left the session wedged forever,
+      // which is exactly why the NEXT mic session then also failed to pick up anything --
+      // not a separate bug, the same stuck session blocking both sides.
+      let settled = false;
+      u.onstart = ()=>{ settled = true; dbgLog('utterance onstart fired'); setStatus('live', 'speech: started'); };
       u.onend = ()=>{
+        settled = true;
         dbgLog('utterance onend fired'); setStatus('live', 'speech: ended ok');
         // Same audio-session release as before a mic start, but done right away here
         // too -- the sooner iOS lets go of the speech-synthesis route after talking,
         // the less likely the NEXT recognition session is to start deaf.
         try { window.speechSynthesis.cancel(); } catch(e){}
       };
-      u.onerror = (ev)=>{ dbgLog('utterance onerror: ' + (ev.error || 'unknown')); setStatus('err', 'speech error: ' + (ev.error || 'unknown')); };
+      u.onerror = (ev)=>{ settled = true; dbgLog('utterance onerror: ' + (ev.error || 'unknown')); setStatus('err', 'speech error: ' + (ev.error || 'unknown')); };
       const voiceCount = (window.speechSynthesis.getVoices() || []).length;
       // iOS Safari can leave the speech engine suspended (accepts speak() calls
       // with no error, but never actually starts talking) -- resume() right
@@ -3165,6 +3176,19 @@ function speakReply(text){
       setStatus('busy', 'speech: speaking now (' + voiceCount + ' voices)');
       window.speechSynthesis.speak(u);
       dbgLog('speak() returned, speaking=' + window.speechSynthesis.speaking + ' pending=' + window.speechSynthesis.pending);
+      // WATCHDOG -- the actual fix. If iOS is going to silently eat this utterance, it
+      // gives us no event at all to react to, ever -- so react to the ABSENCE of one
+      // instead. onstart normally fires within well under a second; if nothing at all
+      // has shown up by 1200ms, treat it as a dropped utterance: force speechSynthesis
+      // .cancel() ourselves so the audio session actually releases (instead of staying
+      // wedged, silently breaking every mic session after it too), and say so on screen
+      // rather than just going quiet.
+      setTimeout(()=>{
+        if (gen !== speakGen || settled) return;
+        dbgLog('no utterance callback 1200ms after speak() -- treating as dropped, forcing cancel so mic still works next');
+        try { window.speechSynthesis.cancel(); } catch(e){}
+        setStatus('err', 'speech: dropped silently');
+      }, 1200);
     }, 60);
   } catch(e){
     dbgLog('speakReply threw: ' + e.message);
