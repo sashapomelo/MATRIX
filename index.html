@@ -377,17 +377,22 @@ function resize(){
 window.addEventListener('resize', resize);
 // iOS Safari has a known, separate bug (distinct from the stale-innerWidth/Height issue the
 // delayed resize() call below already covers): a position:fixed element's actual hit-testing
-// rect -- not just its painted position -- can go stale after an orientation round-trip, so
-// taps land nowhere even though the element is drawn in the right spot. Reading offsetHeight
-// forces a synchronous layout flush, and briefly nudging a transform forces WebKit to rebuild
-// this element's compositing layer from scratch, which is the standard workaround for this exact
-// class of bug. Harmless to run on every resize, not just rotations.
+// rect -- not just its painted position -- can go stale specifically after a landscape-back-to-
+// portrait round-trip, so taps land on whatever is actually underneath (the canvas here) instead,
+// which is exactly why gameplay touches kept working fine while the dock looked normal but did
+// nothing. A lighter transform nudge (tried before this) wasn't enough to force a real rebuild.
+// Briefly pulling the element out of the render tree with display:none and putting it straight
+// back forces WebKit to tear down and rebuild its layout, paint, AND compositing from scratch,
+// rather than the lighter-weight repaint a transform-only nudge gives it. The flicker is one
+// synchronous layout flush, not even a full animation frame, so it isn't visible in practice.
+// Harmless to run on every resize, not just rotations.
 function duelKickDockReflow(){
   const dock = document.getElementById('dock');
   if (!dock) return;
+  const prevDisplay = dock.style.display;
+  dock.style.display = 'none';
   void dock.offsetHeight;
-  dock.style.transform = 'translateZ(0)';
-  requestAnimationFrame(()=>{ dock.style.transform = ''; });
+  dock.style.display = prevDisplay || '';
 }
 // iOS Safari sometimes fires 'resize' (and 'orientationchange') with a still-transitional
 // innerWidth/innerHeight the instant the device finishes rotating -- before its own address-bar/
@@ -584,7 +589,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v47';
+const DUEL_BUILD = 'v48';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
