@@ -230,30 +230,47 @@
 
   /* On-screen debug log -- was dev-only scaffolding with no way to actually open it on a
      phone (nothing ever cleared its `hidden` attribute); now toggled from Settings so it's
-     possible to read on a device with no cable/Web Inspector hookup. position:absolute rather
-     than fixed for the same reason as #dock above (see its comment) -- same bottom-of-screen
-     region, same potential iOS rotation hit-test bug, even though the only interaction this
-     panel needs is scrolling. pointer-events was none (it sat in front of gameplay, had to let
-     touches pass through) -- now auto, since it's only ever reachable when actually shown, and
-     needs to be scrollable once it is. */
+     possible to read on a device with no cable/Web Inspector hookup. Anchored to the TOP of
+     the screen rather than the bottom -- it used to sit just above the dock, in the same
+     region as #settingsPanel (bottom-right), and once shown it visually covered the Settings
+     panel's own toggle button with no way to reach it again to hide it. Top of screen is never
+     shared with any other panel, so it can't block anything else, in Settings or otherwise.
+     position:absolute for the same reason as #dock (see its comment). text/-webkit-user-select
+     added because plain text in a small scrolling div doesn't reliably offer a long-press
+     "select all" on iOS Safari without it. */
   #dbgPanel{
     position:absolute;
     left:8px; right:8px;
-    bottom:calc(max(16px, env(safe-area-inset-bottom,0px)) + 92px);
-    max-height:96px;
+    top:calc(max(8px, env(safe-area-inset-top,0px)) + 44px);
+    max-height:30vh;
     overflow-y:auto;
     font-size:9px;
     line-height:1.35;
     font-family:'JetBrains Mono', monospace;
     color:#8fffb0;
-    background:rgba(0,10,5,0.78);
+    background:rgba(0,10,5,0.9);
     border:1px solid rgba(100,255,160,0.25);
     border-radius:4px;
     padding:4px 6px;
     white-space:pre-wrap;
     pointer-events:auto;
-    z-index:50;
+    -webkit-user-select:text;
+    user-select:text;
+    z-index:60;
   }
+  #dbgPanel .dbgBar{
+    display:flex; gap:6px; justify-content:flex-end;
+    margin-bottom:4px;
+    -webkit-user-select:none; user-select:none;
+  }
+  #dbgPanel .dbgBar button{
+    font-family:inherit; font-size:9px; font-weight:600; letter-spacing:.05em;
+    color:#8fffb0; background:rgba(100,255,160,0.12);
+    border:1px solid rgba(100,255,160,0.35); border-radius:4px;
+    padding:3px 7px;
+  }
+  #dbgPanel .dbgBar button:active{ transform:scale(.95); }
+  #dbgPanel pre{ margin:0; white-space:pre-wrap; word-break:break-word; }
 </style>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -268,10 +285,17 @@
 <div id="hint">hold=push/pull · swipe=steer · 3×tap=burst · 2-finger=stretch/pinch · 5s=reveal</div>
 
 <!-- On-screen debug log -- shows every mic/speech event with a timestamp, kept on screen
-     (not overwritten like the status bar) so it can just be screenshotted. Toggled from the
-     Settings panel (see #dbgToggleBtn) -- it used to be permanently hidden with no way to
-     actually open it on a phone. -->
-<div id="dbgPanel" hidden></div>
+     (not overwritten like the status bar) so it can just be screenshotted or copied. Opened
+     from the Settings panel (see #dbgToggleBtn), but carries its own Copy/Close buttons so it
+     never depends on reaching back into Settings -- which used to be covered up by this exact
+     panel once it was showing. -->
+<div id="dbgPanel" hidden>
+  <div class="dbgBar">
+    <button id="dbgCopyBtn" type="button">Copy</button>
+    <button id="dbgCloseBtn" type="button">Close</button>
+  </div>
+  <pre id="dbgText"></pre>
+</div>
 
 <div id="settingsPanel" hidden>
   <h3>Matrix Voice</h3>
@@ -610,7 +634,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v51';
+const DUEL_BUILD = 'v53';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
@@ -2950,13 +2974,17 @@ function setStatus(kind, text){
    fast-changing text live. Capped so it can't grow forever. Safe to delete,
    along with #dbgLog and its CSS, once iOS speech/mic is sorted out. */
 const dbgEl = document.getElementById('dbgPanel');
+const dbgTextEl = document.getElementById('dbgText');
 let dbgLines = [];
 function dbgLog(msg){
   try {
     const t = new Date().toISOString().slice(11,23);
     dbgLines.push(`[${t}] ${msg}`);
     if (dbgLines.length > 40) dbgLines.shift();
-    if (dbgEl){ dbgEl.textContent = dbgLines.join('\n'); dbgEl.scrollTop = dbgEl.scrollHeight; }
+    // Written into the inner #dbgText <pre>, not dbgEl itself -- dbgEl also holds the
+    // Copy/Close bar now, and overwriting its whole textContent every log line would wipe
+    // those buttons back out again immediately after they're created.
+    if (dbgTextEl){ dbgTextEl.textContent = dbgLines.join('\n'); dbgEl.scrollTop = dbgEl.scrollHeight; }
   } catch(e){}
 }
 
@@ -3000,15 +3028,58 @@ document.getElementById('settingsSave').addEventListener('pointerdown', (e)=>{
   e.stopPropagation(); saveSettings(); settingsPanel.hidden = true;
   setStatus('live', 'settings saved');
 });
-document.getElementById('dbgToggleBtn').addEventListener('pointerdown', (e)=>{
+const dbgToggleBtn = document.getElementById('dbgToggleBtn');
+// Single place that actually shows/hides the panel, used by the Settings toggle, the
+// panel's own Close button, AND the auto-close-on-copy below -- keeps dbgToggleBtn's label
+// correct no matter which of those closed it, instead of only the toggle button knowing.
+function setDbgVisible(v){
+  dbgEl.hidden = !v;
+  dbgToggleBtn.textContent = v ? 'Hide debug log' : 'Show debug log';
+}
+dbgToggleBtn.addEventListener('pointerdown', (e)=>{
   e.stopPropagation();
-  dbgEl.hidden = !dbgEl.hidden;
-  e.currentTarget.textContent = dbgEl.hidden ? 'Show debug log' : 'Hide debug log';
+  setDbgVisible(dbgEl.hidden);
+});
+// The panel's own Close button -- the whole point of this is to never again depend on
+// reaching back into Settings (which this panel used to visually cover) just to hide it.
+document.getElementById('dbgCloseBtn').addEventListener('pointerdown', (e)=>{
+  e.stopPropagation();
+  setDbgVisible(false);
+});
+document.getElementById('dbgCopyBtn').addEventListener('pointerdown', (e)=>{
+  e.stopPropagation();
+  const text = dbgLines.join('\n');
+  // navigator.clipboard needs a secure context (https, or this file opened as a PWA/local
+  // dev server over https) -- it's not guaranteed here, so there's a manual-selection
+  // fallback: a temporary offscreen textarea + execCommand('copy'), which works in plain
+  // Safari too. Either way this is simpler and more reliable than asking a long-press
+  // "select all" gesture to behave itself across 40 wrapped lines of small monospace text.
+  function fallbackCopy(){
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus(); ta.select();
+    try { document.execCommand('copy'); setStatus('live', 'debug log copied'); }
+    catch(err){ setStatus('err', 'copy failed -- select the text manually'); }
+    document.body.removeChild(ta);
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text)
+      .then(()=>setStatus('live', 'debug log copied'))
+      .catch(fallbackCopy);
+  } else {
+    fallbackCopy();
+  }
 });
 ['msgInput','apiKey','modelId'].forEach(id=>{
   document.getElementById(id).addEventListener('pointerdown', e=>e.stopPropagation());
 });
 document.getElementById('dockInner').addEventListener('pointerdown', e=>e.stopPropagation());
+// Stops any tap/long-press used to select the log text (or hit Copy/Close) from also
+// bubbling down into the canvas's own gesture handlers underneath.
+dbgEl.addEventListener('pointerdown', e=>e.stopPropagation());
 
 /* Dragon Ball Duel UI wiring -- purely additive, same stopPropagation-on-the-panel pattern as
    the settings panel above, so a tap inside it never falls through to the canvas/rain. */
@@ -3248,6 +3319,17 @@ let recognizing = false, recognizer = null, finalTranscript = '', stoppedManuall
 // (lastSessionEndAt still 0) is never delayed.
 const MIC_RESTART_GAP_MS = 400;
 let lastSessionEndAt = 0, startPending = false;
+// The OS mic-permission prompt (first mic use on the page, or any time it hasn't been
+// granted/denied yet) can sit on screen for several seconds waiting on the person to tap
+// Allow -- and recognizer.start() doesn't fire onstart until AFTER that's resolved. The
+// "no onstart" watchdog below used a flat 1500ms, which is shorter than that prompt
+// routinely takes, so it was aborting the very first session while the permission dialog
+// was still up on screen -- by the time the person tapped Allow, start() had already been
+// aborted out from under them, which is exactly "takes 4+ seconds, I allow it, then I have
+// to tap the mic button again". Once permission has actually been resolved once, later
+// taps really do start (or fail) within ~1.5s, so only the very first attempt needs the
+// generous allowance.
+let micEverStarted = false;
 if (SR){
   // iOS Safari: reusing the SAME SpeechRecognition instance across multiple
   // start()/stop() cycles reliably breaks after the first session -- every
@@ -3261,7 +3343,7 @@ if (SR){
     r.interimResults = true;
     r.continuous = true;
     r.onstart = ()=>{
-      recognizing = true; stoppedManually = false; finalTranscript = '';
+      recognizing = true; stoppedManually = false; finalTranscript = ''; micEverStarted = true;
       micBtn.classList.add('listening'); setStatus('busy','listening... (tap mic again when done)');
       dbgLog('recognizer.onstart');
     };
@@ -3358,13 +3440,18 @@ if (SR){
       // NEXT tap will still correctly fall into this same "start a new one" branch instead of
       // getting wedged into the "stop" branch above.
       const justStarted = recognizer;
+      // See micEverStarted's declaration comment: the very first start() on the page can
+      // legitimately take several seconds to fire onstart while the OS permission prompt
+      // is up waiting on a tap, so it gets a much longer leash here -- every later start()
+      // (permission already resolved one way or another) keeps the original tight 1500ms.
+      const watchdogMs = micEverStarted ? 1500 : 10000;
       setTimeout(()=>{
         if (recognizer === justStarted && !recognizing){
-          dbgLog('no onstart 1500ms after start() -- treating as failed');
+          dbgLog('no onstart ' + watchdogMs + 'ms after start() -- treating as failed');
           try { justStarted.abort(); } catch(err){}
           setStatus('err','mic: no response -- try tapping again');
         }
-      }, 1500);
+      }, watchdogMs);
     };
     if (wait > 0){
       dbgLog('restarting mic too soon after last session (' + Math.round(gap) + 'ms) -- waiting ' + wait + 'ms so iOS actually releases it first');
