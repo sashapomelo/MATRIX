@@ -634,7 +634,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v54';
+const DUEL_BUILD = 'v55';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
@@ -3288,12 +3288,17 @@ function speakReply(text){
 // on pendingSpeechText above for why a dropped reply can't just be retried on a timer; it
 // needs to ride an actual gesture. No leading cancel()/delay here on purpose, unlike the
 // normal path above -- we want this as close to synchronous-in-the-gesture as possible.
+// Returns true when it actually attempted a retry, so a caller that's ALSO about to touch
+// the recognizer (see micBtn's handler) knows to hold off this one tap -- the retry log
+// confirmed starting/stopping a recognition session, including our own pre-mic-start
+// cancel() a few lines below, interrupts the very utterance we just fired, every time.
 function retryPendingSpeechFromGesture(){
-  if (!pendingSpeechText || pendingSpeechGen !== speakGen) return;
+  if (!pendingSpeechText || pendingSpeechGen !== speakGen) return false;
   const text = pendingSpeechText, gen = pendingSpeechGen;
   pendingSpeechText = null;
   dbgLog('retrying dropped speech from a real tap');
   try { attemptSpeak(text, gen, true); } catch(e){ dbgLog('retry attemptSpeak threw: ' + e.message); }
+  return true;
 }
 
 /* iOS Safari only allows speechSynthesis.speak() to fire reliably on the back of a direct
@@ -3435,7 +3440,17 @@ if (SR){
     e.stopPropagation();
     dbgLog('mic tapped, recognizing=' + recognizing);
     unlockSpeech();
-    retryPendingSpeechFromGesture();
+    // If there's a dropped reply waiting, THIS tap is spent entirely on flushing it, and
+    // the mic action below is skipped for now -- on-device logs showed starting or
+    // stopping a recognition session in the very same gesture reliably interrupts the
+    // speech we just fired (iOS tears it down the instant the audio route changes for the
+    // mic, whether that's our own cancel() just below or just recognizer.start()/stop()
+    // itself), so touching both at once in one tap was the reason every retry kept failing.
+    // One extra tap to actually get to the mic is a small price for the reply being heard.
+    if (retryPendingSpeechFromGesture()){
+      setStatus('live', 'finishing last reply -- tap mic again to talk');
+      return;
+    }
     if (recognizing){
       stoppedManually = true;
       try { recognizer.stop(); } catch(err){ dbgLog('recognizer.stop() threw: ' + err.message); }
