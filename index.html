@@ -634,7 +634,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v55';
+const DUEL_BUILD = 'v56';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
@@ -3357,7 +3357,7 @@ let recognizing = false, recognizer = null, finalTranscript = '', stoppedManuall
 // the whole session). Spacing restarts out by this many ms gives iOS time to actually let
 // go of the mic first. Only matters between sessions, so the very first tap of the page
 // (lastSessionEndAt still 0) is never delayed.
-const MIC_RESTART_GAP_MS = 400;
+const MIC_RESTART_GAP_MS = 700;
 let lastSessionEndAt = 0, startPending = false;
 // The OS mic-permission prompt (first mic use on the page, or any time it hasn't been
 // granted/denied yet) can sit on screen for several seconds waiting on the person to tap
@@ -3382,8 +3382,11 @@ if (SR){
     r.lang = 'en-US';
     r.interimResults = true;
     r.continuous = true;
+    r._everStarted = false; // see the "no onstart" watchdog below -- this, not the global
+    // `recognizing` flag, is what actually answers "did onstart ever fire for THIS instance".
     r.onstart = ()=>{
       recognizing = true; stoppedManually = false; finalTranscript = ''; micEverStarted = true;
+      r._everStarted = true;
       micBtn.classList.add('listening'); setStatus('busy','listening... (tap mic again when done)');
       dbgLog('recognizer.onstart');
     };
@@ -3497,7 +3500,16 @@ if (SR){
       // (permission already resolved one way or another) keeps the original tight 1500ms.
       const watchdogMs = micEverStarted ? 1500 : 10000;
       setTimeout(()=>{
-        if (recognizer === justStarted && !recognizing){
+        // Checking !recognizing here (as before) was a real bug, confirmed from an on-device
+        // log: `recognizing` also goes back to false the moment a session ends NORMALLY (via
+        // onend), so a short session that started fine, captured speech, and was manually
+        // stopped well inside this window got mistaken for "never started" the instant this
+        // timer finally fired -- which then called .abort() on an already-finished recognizer
+        // and slapped a false "no response" error over a perfectly good result. _everStarted
+        // is set once, permanently, the moment THIS instance's onstart actually fires, so it
+        // can't be un-set by a later onend -- that's the only correct way to ask "did onstart
+        // ever fire for this particular start() call".
+        if (recognizer === justStarted && !justStarted._everStarted){
           dbgLog('no onstart ' + watchdogMs + 'ms after start() -- treating as failed');
           try { justStarted.abort(); } catch(err){}
           setStatus('err','mic: no response -- try tapping again');
