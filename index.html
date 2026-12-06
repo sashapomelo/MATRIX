@@ -634,7 +634,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v56';
+const DUEL_BUILD = 'v57';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
@@ -3226,10 +3226,15 @@ function attemptSpeak(text, gen, viaGesture){
   u.onend = ()=>{
     settled = true;
     dbgLog('utterance onend fired'); setStatus('live', 'speech: ended ok');
-    // Same audio-session release as before a mic start, but done right away here
-    // too -- the sooner iOS lets go of the speech-synthesis route after talking,
-    // the less likely the NEXT recognition session is to start deaf.
-    try { window.speechSynthesis.cancel(); } catch(e){}
+    // A cancel() used to run here too, on the theory that it'd help release the audio
+    // session sooner for the next mic session -- removed. On-device logs showed
+    // retries dropping silently even on a perfectly clean, isolated gesture with zero
+    // mic activity anywhere nearby, which points at the opposite problem: this engine
+    // is a known iOS trouble spot, and calling cancel() repeatedly -- including as a
+    // no-op on an engine that's already idle, which this always was (onend already
+    // means the utterance is done, nothing left to cancel) -- is a plausible way to
+    // wedge it for the rest of the page's life. Every cancel() call left in the file
+    // now only fires when something is actually speaking or queued.
   };
   u.onerror = (ev)=>{
     settled = true;
@@ -3256,8 +3261,15 @@ function attemptSpeak(text, gen, viaGesture){
   // tap, and say so on screen rather than just going quiet.
   setTimeout(()=>{
     if (gen !== speakGen || settled) return;
-    dbgLog('no utterance callback 1200ms after speak() -- treating as dropped, forcing cancel so mic still works next');
-    try { window.speechSynthesis.cancel(); } catch(e){}
+    dbgLog('no utterance callback 1200ms after speak() -- treating as dropped');
+    // cancel() here used to be unconditional -- removed. Every single capture of this
+    // exact moment showed speaking=false/pending=false already, meaning there was never
+    // anything for cancel() to actually act on here; it was a no-op every time, and (per
+    // the theory above) a plausibly harmful one. Only call it if there's really something
+    // queued to clear.
+    if (window.speechSynthesis.speaking || window.speechSynthesis.pending){
+      try { window.speechSynthesis.cancel(); } catch(e){}
+    }
     pendingSpeechText = text; pendingSpeechGen = gen;
     setStatus('err', 'speech: dropped silently -- will retry on next tap');
   }, 1200);
@@ -3268,7 +3280,13 @@ function speakReply(text){
   dbgLog('speakReply() called, text len ' + text.length);
   try {
     if (!('speechSynthesis' in window)){ dbgLog('no speechSynthesis in window'); return; }
-    window.speechSynthesis.cancel();
+    // Used to be unconditional -- on-device logs always showed speaking=false/pending=false
+    // by the time any of this runs (a new reply arriving is rarely racing an utterance still
+    // actually in flight), so this was almost always a no-op cancel() call, and no-op cancel()
+    // calls are the leading suspect for why speech stops working at all after the first reply.
+    if (window.speechSynthesis.speaking || window.speechSynthesis.pending){
+      window.speechSynthesis.cancel();
+    }
     const gen = ++speakGen;
     pendingSpeechText = null; // this reply supersedes whatever was queued for retry, if anything
     // iOS Safari has a long-standing bug where speak() called in the same tick
@@ -3485,8 +3503,13 @@ if (SR){
       // played through speechSynthesis in between recognition sessions -- i.e. every
       // time here, since the reply gets spoken aloud between mic turns. resume() alone
       // (used elsewhere) doesn't fully let go of the audio session; an explicit cancel()
-      // does. Harmless no-op if nothing is actually speaking.
-      try { window.speechSynthesis.cancel(); dbgLog('speechSynthesis.cancel() before mic start'); } catch(e){}
+      // does. Only worth doing when something's actually speaking/queued, though -- on
+      // further on-device evidence, a cancel() with nothing to cancel is a prime suspect
+      // for wedging speechSynthesis for the rest of the page's life, and there's nothing
+      // for it to release here if nothing's actually holding the audio route.
+      if (window.speechSynthesis.speaking || window.speechSynthesis.pending){
+        try { window.speechSynthesis.cancel(); dbgLog('speechSynthesis.cancel() before mic start'); } catch(e){}
+      }
       recognizer = createRecognizer(); // fresh instance every time, see note above
       try { recognizer.start(); } catch(e){ dbgLog('recognizer.start() threw: ' + e.message); }
       // Same watchdog, other direction: if start() doesn't actually produce onstart shortly,
