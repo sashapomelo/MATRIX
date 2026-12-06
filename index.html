@@ -634,7 +634,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v57';
+const DUEL_BUILD = 'v58';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
@@ -3367,27 +3367,6 @@ msgInput.addEventListener('keydown', (e)=>{ if (e.key==='Enter'){ unlockSpeech()
    talk through pauses; only the explicit stop actually sends it. */
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let recognizing = false, recognizer = null, finalTranscript = '', stoppedManually = false;
-// iOS Safari: starting a brand-new recognition session too soon after the previous one
-// tore down can come up "started" (onstart/onaudiostart both fire, mic button goes red)
-// while the audio hardware hasn't actually finished releasing from the last session --
-// so it looks like it's listening but never captures a single sample (confirmed from the
-// on-device debug log: onaudiostart fires, then nothing -- not even onspeechstart -- for
-// the whole session). Spacing restarts out by this many ms gives iOS time to actually let
-// go of the mic first. Only matters between sessions, so the very first tap of the page
-// (lastSessionEndAt still 0) is never delayed.
-const MIC_RESTART_GAP_MS = 700;
-let lastSessionEndAt = 0, startPending = false;
-// The OS mic-permission prompt (first mic use on the page, or any time it hasn't been
-// granted/denied yet) can sit on screen for several seconds waiting on the person to tap
-// Allow -- and recognizer.start() doesn't fire onstart until AFTER that's resolved. The
-// "no onstart" watchdog below used a flat 1500ms, which is shorter than that prompt
-// routinely takes, so it was aborting the very first session while the permission dialog
-// was still up on screen -- by the time the person tapped Allow, start() had already been
-// aborted out from under them, which is exactly "takes 4+ seconds, I allow it, then I have
-// to tap the mic button again". Once permission has actually been resolved once, later
-// taps really do start (or fail) within ~1.5s, so only the very first attempt needs the
-// generous allowance.
-let micEverStarted = false;
 if (SR){
   // iOS Safari: reusing the SAME SpeechRecognition instance across multiple
   // start()/stop() cycles reliably breaks after the first session -- every
@@ -3400,11 +3379,8 @@ if (SR){
     r.lang = 'en-US';
     r.interimResults = true;
     r.continuous = true;
-    r._everStarted = false; // see the "no onstart" watchdog below -- this, not the global
-    // `recognizing` flag, is what actually answers "did onstart ever fire for THIS instance".
     r.onstart = ()=>{
-      recognizing = true; stoppedManually = false; finalTranscript = ''; micEverStarted = true;
-      r._everStarted = true;
+      recognizing = true; stoppedManually = false; finalTranscript = '';
       micBtn.classList.add('listening'); setStatus('busy','listening... (tap mic again when done)');
       dbgLog('recognizer.onstart');
     };
@@ -3445,7 +3421,6 @@ if (SR){
       // harm calling resume() on an already-active engine, or on browsers that
       // never needed it) should keep spoken replies working right after a mic turn.
       try { window.speechSynthesis.resume(); dbgLog('speechSynthesis.resume() after mic session'); } catch(e){}
-      lastSessionEndAt = Date.now();
       // Always put the status back to normal here -- previously this only happened
       // when stoppedManually was false, or when manually stopped WITH text to send.
       // A manual stop with nothing transcribed (e.g. you just tapped to cancel, or
@@ -3457,6 +3432,14 @@ if (SR){
     return r;
   }
   recognizer = createRecognizer();
+  // SIMPLIFIED (back to basics) -- this used to be a much longer handler with an artificial
+  // restart-gap delay and two separate auto-abort watchdog timers, all added across earlier
+  // rounds of guessing at iOS quirks from logs. One of those watchdogs was just caught, red-
+  // handed, in an on-device log: it misfired on a session that had already finished normally
+  // and force-aborted it anyway, which is a very plausible explanation for "mic works once
+  // then quits" all by itself -- a self-inflicted failure dressed up as a fix. None of it ever
+  // demonstrably helped (the speech side kept failing the same way with or without any of
+  // this), so all of it is gone. Back to: tap starts a fresh recognizer, tap again stops it.
   micBtn.addEventListener('pointerdown', (e)=>{
     e.stopPropagation();
     dbgLog('mic tapped, recognizing=' + recognizing);
@@ -3464,10 +3447,9 @@ if (SR){
     // If there's a dropped reply waiting, THIS tap is spent entirely on flushing it, and
     // the mic action below is skipped for now -- on-device logs showed starting or
     // stopping a recognition session in the very same gesture reliably interrupts the
-    // speech we just fired (iOS tears it down the instant the audio route changes for the
-    // mic, whether that's our own cancel() just below or just recognizer.start()/stop()
-    // itself), so touching both at once in one tap was the reason every retry kept failing.
-    // One extra tap to actually get to the mic is a small price for the reply being heard.
+    // speech we just fired, so touching both at once in one tap was the reason every
+    // retry kept failing. One extra tap to actually get to the mic is a small price for
+    // the reply being heard.
     if (retryPendingSpeechFromGesture()){
       setStatus('live', 'finishing last reply -- tap mic again to talk');
       return;
@@ -3475,78 +3457,16 @@ if (SR){
     if (recognizing){
       stoppedManually = true;
       try { recognizer.stop(); } catch(err){ dbgLog('recognizer.stop() threw: ' + err.message); }
-      // WATCHDOG -- this is the actual fix for "works once, then every later tap does
-      // nothing": iOS Safari can let a recognition session die internally without ever
-      // firing onend, so `recognizing` stays stuck true forever and every tap after that
-      // just calls .stop() on a session that isn't really running -- which does nothing,
-      // visibly. If onend hasn't shown up shortly after we asked it to stop, force the
-      // state back to idle ourselves instead of trusting iOS to tell us.
-      const stale = recognizer;
-      setTimeout(()=>{
-        if (recognizer === stale && recognizing){
-          dbgLog('no onend ' + '700ms after stop() -- forcing reset so the next tap works');
-          try { stale.abort(); } catch(err){}
-          recognizing = false;
-          micBtn.classList.remove('listening');
-          setStatus('live','rain running');
-        }
-      }, 700);
       return;
     }
-    if (startPending) { dbgLog('mic tapped again while warming up -- ignoring extra tap'); return; }
-    const gap = lastSessionEndAt ? Date.now() - lastSessionEndAt : Infinity;
-    const wait = Math.max(0, MIC_RESTART_GAP_MS - gap);
-    const reallyStart = ()=>{
-      startPending = false;
-      // Found via other iOS 16 reports of this exact symptom (session "starts" but
-      // never actually captures audio): it happens specifically when something was
-      // played through speechSynthesis in between recognition sessions -- i.e. every
-      // time here, since the reply gets spoken aloud between mic turns. resume() alone
-      // (used elsewhere) doesn't fully let go of the audio session; an explicit cancel()
-      // does. Only worth doing when something's actually speaking/queued, though -- on
-      // further on-device evidence, a cancel() with nothing to cancel is a prime suspect
-      // for wedging speechSynthesis for the rest of the page's life, and there's nothing
-      // for it to release here if nothing's actually holding the audio route.
-      if (window.speechSynthesis.speaking || window.speechSynthesis.pending){
-        try { window.speechSynthesis.cancel(); dbgLog('speechSynthesis.cancel() before mic start'); } catch(e){}
-      }
-      recognizer = createRecognizer(); // fresh instance every time, see note above
-      try { recognizer.start(); } catch(e){ dbgLog('recognizer.start() threw: ' + e.message); }
-      // Same watchdog, other direction: if start() doesn't actually produce onstart shortly,
-      // the session likely died silently too -- since `recognizing` never flips true, the
-      // NEXT tap will still correctly fall into this same "start a new one" branch instead of
-      // getting wedged into the "stop" branch above.
-      const justStarted = recognizer;
-      // See micEverStarted's declaration comment: the very first start() on the page can
-      // legitimately take several seconds to fire onstart while the OS permission prompt
-      // is up waiting on a tap, so it gets a much longer leash here -- every later start()
-      // (permission already resolved one way or another) keeps the original tight 1500ms.
-      const watchdogMs = micEverStarted ? 1500 : 10000;
-      setTimeout(()=>{
-        // Checking !recognizing here (as before) was a real bug, confirmed from an on-device
-        // log: `recognizing` also goes back to false the moment a session ends NORMALLY (via
-        // onend), so a short session that started fine, captured speech, and was manually
-        // stopped well inside this window got mistaken for "never started" the instant this
-        // timer finally fired -- which then called .abort() on an already-finished recognizer
-        // and slapped a false "no response" error over a perfectly good result. _everStarted
-        // is set once, permanently, the moment THIS instance's onstart actually fires, so it
-        // can't be un-set by a later onend -- that's the only correct way to ask "did onstart
-        // ever fire for this particular start() call".
-        if (recognizer === justStarted && !justStarted._everStarted){
-          dbgLog('no onstart ' + watchdogMs + 'ms after start() -- treating as failed');
-          try { justStarted.abort(); } catch(err){}
-          setStatus('err','mic: no response -- try tapping again');
-        }
-      }, watchdogMs);
-    };
-    if (wait > 0){
-      dbgLog('restarting mic too soon after last session (' + Math.round(gap) + 'ms) -- waiting ' + wait + 'ms so iOS actually releases it first');
-      startPending = true;
-      setStatus('busy','mic: warming up...');
-      setTimeout(reallyStart, wait);
-    } else {
-      reallyStart();
+    if (window.speechSynthesis.speaking || window.speechSynthesis.pending){
+      try { window.speechSynthesis.cancel(); dbgLog('speechSynthesis.cancel() before mic start'); } catch(e){}
     }
+    recognizer = createRecognizer(); // fresh instance every time -- reusing one across
+    // multiple start()/stop() cycles was the one iOS workaround that traced back to an
+    // actual confirmed symptom (every attempt after the first firing 'aborted' immediately
+    // with nothing recognized), so this one stays.
+    try { recognizer.start(); } catch(e){ dbgLog('recognizer.start() threw: ' + e.message); }
   });
 } else {
   micBtn.title = 'speech recognition not supported in this browser -- type instead';
