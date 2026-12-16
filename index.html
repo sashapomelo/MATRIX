@@ -634,7 +634,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v59';
+const DUEL_BUILD = 'v60';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
@@ -838,7 +838,12 @@ function deflectAgainstFireball(cx, cy){
 
 function drawFireball(){
   if (!fireball) return;
-  const FLAME = ['#ff2a1a','#ff8a3c','#ffd04a'];
+  // Default palette, unchanged -- what the regular (non-Duel) Dragon Ball game always sees,
+  // and what Duel mode sees too below a 3-match win streak. Only a 3+ streak, and only while
+  // actually in an active duel, swaps this for a hotter gold variant -- deliberately a small,
+  // single-tier change rather than anything elaborate, to see how it reads before going further.
+  let FLAME = ['#ff2a1a','#ff8a3c','#ffd04a'];
+  if (duelActive && duelWinStreak >= 3) FLAME = ['#ff6a00','#ffb400','#fff066'];
   ctx.save();
 
   // Held in a duel: visually swell up, like it's being squeezed/held down under the finger
@@ -933,6 +938,12 @@ function dbMaybeExpire(now){
 let duelActive = false;
 let duelRoom = '';
 let duelRole = ''; // 'host' | 'guest'
+// Consecutive MATCHES won in a row by this device, across rematches in the same room --
+// not the same thing as duelScoreA/B, which are points within one match. Purely a local,
+// cosmetic flourish (see drawFireball()'s FLAME palette below) -- never sent over the
+// network, so it can't affect anything the other player sees or any gameplay logic.
+// Reset on disconnect (new opponent/room = fresh streak), kept across a rematch.
+let duelWinStreak = 0;
 let duelThrowSource = null, duelScoreASource = null, duelScoreBSource = null;
 let duelLastSeenThrowTs = 0; // own-echo suppression, room-scoped (separate from solo dbLastSeenTs)
 let duelScoreA = 0, duelScoreB = 0; // hitsTaken by host / by guest, synced from Firebase
@@ -1242,6 +1253,7 @@ function duelDisconnect(){
   duelLastServeTotal = -1;
   duelMatchOverShown = false;
   duelPeerConnected = false; duelPeerConnectedAt = 0; // next room needs its own fresh "is anyone else here" check
+  duelWinStreak = 0; // leaving the room/opponent -- a new one starts the streak over
   document.getElementById('duelPanel').hidden = true; // in case we were leaving FROM the match-over screen
   duelHeld = false; duelHeldPointerId = null; duelHeldFromServe = false;
 }
@@ -1356,6 +1368,10 @@ function duelSyncMatchOverUI(){
     if (over){
       const my = duelRole === 'host' ? duelScoreB : duelScoreA;
       const their = duelRole === 'host' ? duelScoreA : duelScoreB;
+      // Local-only win-streak tally -- see duelWinStreak's declaration comment. This runs
+      // exactly once per match (guarded by the over===duelMatchOverShown check above), right
+      // at the moment the match actually ends, so it can't double-count on repeated frames.
+      duelWinStreak = (my > their) ? duelWinStreak + 1 : 0;
       const el = document.getElementById('duelMatchOverText');
       if (el) el.textContent = (my > their ? 'You win! ' : 'You lose. ') + my + ' - ' + their;
       document.getElementById('duelPanel').hidden = false;
