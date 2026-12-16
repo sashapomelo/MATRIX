@@ -634,7 +634,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v58';
+const DUEL_BUILD = 'v59';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
@@ -3456,7 +3456,17 @@ if (SR){
     }
     if (recognizing){
       stoppedManually = true;
-      try { recognizer.stop(); } catch(err){ dbgLog('recognizer.stop() threw: ' + err.message); }
+      // .stop() asks iOS to gracefully flush final results before tearing the session
+      // down -- on-device logs (even with fresh instances every time, and gaps of several
+      // seconds between taps, ruling out "too soon after last session") kept showing the
+      // SAME pattern: first session ever on the page captures real audio fine, every one
+      // after it "starts" normally (onstart/onaudiostart both fire) but never captures a
+      // single sample again. .abort() tears the session down immediately instead of
+      // asking nicely -- a known, more reliable way to actually release iOS's audio
+      // hardware between sessions. continuous+interimResults already means finalTranscript
+      // is built up live as you talk (see onresult above), not only once stop() settles
+      // things, so there's very little left to flush by the time a manual stop happens.
+      try { recognizer.abort(); } catch(err){ dbgLog('recognizer.abort() threw: ' + err.message); }
       return;
     }
     if (window.speechSynthesis.speaking || window.speechSynthesis.pending){
