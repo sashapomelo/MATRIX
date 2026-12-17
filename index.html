@@ -634,7 +634,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v60';
+const DUEL_BUILD = 'v61';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
@@ -893,6 +893,27 @@ function drawFireball(){
   ctx.restore();
 }
 
+// Ghost of the OPPONENT's ball while THEY hold/move it, not yet thrown -- see duelPeerHold's
+// declaration comment. Deliberately much simpler than drawFireball() (no trail, no spinning
+// glyph ring, no held-scale bulge): it needs to read at a glance as "not a real threat yet,
+// just a warning", never be mistaken for an actual incoming ball someone needs to block, and
+// never participate in any catch/collision logic -- it's display-only, nothing reads its
+// position for gameplay.
+function drawDuelPeerHold(){
+  if (!duelPeerHold.active || fireball) return; // never draw a ghost on top of a real ball (shouldn't overlap anyway, but a dropped/odd packet is cheap insurance)
+  const t = performance.now();
+  const pulse = 0.55 + 0.25*Math.sin(t/220); // gentle pulse so it reads as "live", not a static sticker
+  ctx.save();
+  ctx.globalAlpha = pulse;
+  const grad = ctx.createRadialGradient(duelPeerHold.x, duelPeerHold.y, 0, duelPeerHold.x, duelPeerHold.y, DB_SWIRL_R*0.3);
+  grad.addColorStop(0, 'rgba(255,80,40,0.7)');
+  grad.addColorStop(1, 'rgba(255,40,10,0)');
+  ctx.fillStyle = grad;
+  ctx.beginPath(); ctx.arc(duelPeerHold.x, duelPeerHold.y, DB_SWIRL_R*0.3, 0, Math.PI*2); ctx.fill();
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+
 function dbMaybeExpire(now){
   if (!fireball) return;
   if (duelHeld) return; // a held ball never expires, however long it's carried
@@ -960,6 +981,20 @@ let duelHeld = false, duelHeldPointerId = null; // true while a caught ball is s
 // of this below for why a serve pickup needs different release handling than a real catch.
 let duelHeldFromServe = false;
 let duelHeldStartX = 0, duelHeldStartY = 0; // where the catch happened -- duelReleaseThrow() measures the drag from here
+
+/* ---- live "ball being held/moved" preview, shown on the OPPONENT's screen ---------------
+   Purely a visual tell -- while you're holding the ball (about to throw, or still deciding),
+   your current position gets broadcast (throttled) over the same throws/current.json channel
+   everything else already piggybacks on, so your opponent can see it drifting around BEFORE
+   you actually release it. Lets them react to a feint instead of only ever seeing a ball that's
+   already committed and in flight -- the whole point being it's now genuinely risky to wave it
+   around teasing them, not free information only you had. Mirrored the same "my near edge is
+   always their near edge" way actual throws already are (see dbOppositeDir's comment) -- full
+   point-reflection through the screen's center, since a held ball isn't anchored to one edge/
+   axis the way an in-flight ball is, so there's no single "cross axis to preserve" to reuse. */
+const DUEL_HOLD_BROADCAST_MS = 110; // throttle -- smooth enough to read as motion, far short of flooding Firebase with a write per pointermove event
+let duelLastHoldBroadcastAt = 0;
+let duelPeerHold = { active:false, x:0, y:0, lastMsgAt:0 }; // the GHOST I see of THEM holding/moving their ball
 let duelFlashMsg = '', duelFlashUntil = 0;
 
 function duelFlash(text){ duelFlashMsg = text; duelFlashUntil = performance.now() + 1200; }
@@ -1163,8 +1198,22 @@ function duelConnect(){
           // opening a dedicated one) -- reset both local score variables together in one step
           // before anything re-derives "whose serve"/"is the match over" from them.
           duelScoreA = 0; duelScoreB = 0; duelMyHitsTaken = 0;
+          duelPeerHold.active = false; // fresh match -- no stale ghost carried over
           duelUpdateHud(); duelBellyResetRally(); duelSyncMatchOverUI();
           duelPutScoreField(0);
+          return;
+        }
+        if (t.hold){
+          // Live preview of THEM holding/moving their ball before throwing -- see
+          // duelSendHoldPosition()'s comment for the full reasoning and the mirroring choice.
+          // Full point-reflection through center: a held ball isn't anchored to one edge the
+          // way an in-flight one is, so (unlike a real throw) there's no single preserved
+          // "cross axis" to reuse here.
+          duelPeerHold = { active:true, x: (1 - t.x) * W, y: (1 - t.y) * H, lastMsgAt: performance.now() };
+          return;
+        }
+        if (t.holdEnd){
+          duelPeerHold.active = false;
           return;
         }
         if (t.join){
@@ -1254,6 +1303,7 @@ function duelDisconnect(){
   duelMatchOverShown = false;
   duelPeerConnected = false; duelPeerConnectedAt = 0; // next room needs its own fresh "is anyone else here" check
   duelWinStreak = 0; // leaving the room/opponent -- a new one starts the streak over
+  duelPeerHold.active = false; // next room starts with no stale ghost on screen
   document.getElementById('duelPanel').hidden = true; // in case we were leaving FROM the match-over screen
   duelHeld = false; duelHeldPointerId = null; duelHeldFromServe = false;
 }
@@ -1321,6 +1371,30 @@ function duelPutWithRetry(url, body, label){
   });
 }
 function duelPutThrowBody(url, body){ duelPutWithRetry(url, body, 'throw'); }
+// Fire-and-forget, deliberately NOT using duelPutWithRetry's retry -- a missed hold-position
+// update is totally harmless (the very next one, barely a tenth of a second later, supersedes
+// it), so there's nothing worth a retry for, unlike a real throw or score where losing the
+// write actually matters.
+function duelSendHoldPosition(x, y){
+  const url = dbFirebaseUrl();
+  if (!url || !duelRoom) return;
+  const now = performance.now();
+  if (now - duelLastHoldBroadcastAt < DUEL_HOLD_BROADCAST_MS) return;
+  duelLastHoldBroadcastAt = now;
+  const body = { hold:true, x: x/W, y: y/H, from: DB_CLIENT_ID, ts: {'.sv':'timestamp'} };
+  fetch(url + '/rooms/' + duelRoom + '/throws/current.json',
+    { method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body), cache:'no-store' })
+    .catch(e=>{}); // next update is already on the way regardless -- nothing to do about one dropped frame of motion
+}
+// Explicit "I let go without throwing" signal -- covers putting a serve ball back down (see
+// pointerUp()'s 34px-drag guard). An actual throw doesn't need this: duelHandleIncomingThrow()
+// on the receiving end already clears duelPeerHold itself the moment a real throw arrives.
+function duelSendHoldEnded(){
+  const url = dbFirebaseUrl();
+  if (!url || !duelRoom) return;
+  duelPutThrowBody(url + '/rooms/' + duelRoom + '/throws/current.json',
+    { holdEnd:true, from: DB_CLIENT_ID, ts: {'.sv':'timestamp'} });
+}
 // Writes MY OWN hits-taken count to my scoreA/scoreB slot -- the one thing BOTH devices' whole
 // turn-based serve system (duelCurrentServer()) depends on ever landing in Firebase at all. See
 // duelPutWithRetry()'s comment for why this needed its own retry just as much as a thrown ball did.
@@ -1425,6 +1499,7 @@ function duelThrow(dir, crossPos){
 }
 
 function duelHandleIncomingThrow(t){
+  duelPeerHold.active = false; // a real throw supersedes any ghost of it being held/moved around
   if (duelIsMatchOver()) return; // match already decided -- ignore a throw that was already in flight
   // One ball in flight at a time -- if a throw is already incoming and unresolved, drop this
   // new one rather than overwriting duelIncoming mid-flight (which would corrupt the first
@@ -1666,6 +1741,12 @@ let duelHintUntil = 0;
 // happens to be momentarily clear.
 function duelServeTick(){
   if (!duelActive) return;
+  // Safety net for the held-ball ghost (see duelPeerHold's declaration comment): an explicit
+  // holdEnd signal clears it instantly in the normal case, but that's one more network message
+  // that can be dropped -- if nothing's arrived in a while, the opponent almost certainly isn't
+  // still holding it (every real throw also stops the updates, since a different payload shape
+  // is sent instead), so just let it fade on its own rather than risk a ghost frozen forever.
+  if (duelPeerHold.active && performance.now() - duelPeerHold.lastMsgAt > 600) duelPeerHold.active = false;
   duelSyncMatchOverUI(); // per-frame redundancy -- self-corrects within ~16ms even if a listener callback was ever missed or threw
   if (duelIsMatchOver()) return; // match's over -- duelMatchOverView is up, waiting on Rematch/Leave
   if (!duelPeerConnected) return; // no one else in the room yet -- see duelPeerConnected's declaration comment
@@ -1978,6 +2059,7 @@ canvas.addEventListener('pointerdown', (e)=>{
 canvas.addEventListener('pointermove', (e)=>{
   if (duelHeld && e.pointerId === duelHeldPointerId && fireball){
     fireball.x = e.clientX; fireball.y = e.clientY; // the ball just follows this finger around
+    duelSendHoldPosition(fireball.x, fireball.y); // let the opponent see it moving too -- see its own comment
   }
   if (pointers.has(e.pointerId)) pointers.set(e.pointerId, { x:e.clientX, y:e.clientY });
 
@@ -2015,6 +2097,7 @@ function pointerUp(e){
       duelServeReady = true;
       fireball.x = W/2; fireball.y = H/2;
       duelFlash('Your throw -- pick it up!');
+      duelSendHoldEnded(); // let go without throwing -- tell the opponent's ghost of me to disappear
     } else {
       duelHeldFromServe = false;
       duelReleaseThrow(); // throws it back
@@ -2966,6 +3049,7 @@ function frame(){
 
   ctx.shadowBlur = 0; // don't let a halo from the last rain glyph bleed into the message text below
   drawMessageOverlay(now);
+  drawDuelPeerHold();
   drawFireball();
   dbMaybeExpire(now);
   duelBellyTick(now); // no-op unless a belly round is pending -- counts down, then auto-throws
