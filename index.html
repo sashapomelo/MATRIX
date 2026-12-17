@@ -634,7 +634,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v61';
+const DUEL_BUILD = 'v62';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
@@ -981,6 +981,23 @@ let duelHeld = false, duelHeldPointerId = null; // true while a caught ball is s
 // of this below for why a serve pickup needs different release handling than a real catch.
 let duelHeldFromServe = false;
 let duelHeldStartX = 0, duelHeldStartY = 0; // where the catch happened -- duelReleaseThrow() measures the drag from here
+
+/* ---- gesture-driven throw speed -------------------------------------------------------
+   Used to always take the same fixed DB_DURATION_MS to reach the edge no matter how the
+   ball was released -- a careless slow let-go and a fast flick looked identical. Now the
+   RECENT motion right before release (not the whole hold, which can include a long pause
+   while deciding/feinting -- see duelPeerHold above) sets the speed: a slow release flies
+   slowly, a fast flick flies fast, measured in SCREEN-FRACTIONS per second rather than raw
+   pixels so the same gesture feels the same whether it's thrown from a phone or a desktop
+   (a wide screen needs more raw px/sec to "feel" as fast as a narrow one does). That
+   normalized number is sent as part of the throw -- see duelReleaseThrow()/
+   duelHandleIncomingThrow() -- so the receiver reconstructs a matching speed on ITS OWN
+   screen size rather than both sides just assuming a shared fixed duration like before. */
+const DUEL_HOLD_HISTORY_MS = 140; // how far back to look for "how fast were you actually moving it", not the whole hold
+const DUEL_MID_NORM_SPEED = 1000 / DB_DURATION_MS; // screens/sec that reproduces today's old fixed-duration feel, as a sane middle reference
+const DUEL_MIN_NORM_SPEED = DUEL_MID_NORM_SPEED * 0.4;  // a careless/slow let-go -- noticeably lazy, not a full stop
+const DUEL_MAX_NORM_SPEED = DUEL_MID_NORM_SPEED * 2.5;  // a real flick -- noticeably snappy, not yet the belly-mode escalation (future work)
+let duelHeldHistory = []; // rolling {x,y,t} samples while a ball is held, newest last -- reset fresh on every new catch/pickup
 
 /* ---- live "ball being held/moved" preview, shown on the OPPONENT's screen ---------------
    Purely a visual tell -- while you're holding the ball (about to throw, or still deciding),
@@ -1528,8 +1545,16 @@ function duelHandleIncomingThrow(t){
   // the full nominal duration instead. The ball still visibly arrives late (nothing fixes
   // that without speeding up the board's own PUT), it just doesn't also animate unnaturally fast.
   const fromCyd = t.from === 'cyd';
+  // Gesture-driven throw speed (see duelReleaseThrow()/duelMeasureThrowSpeed()): a per-throw
+  // duration now rides along in t.durMs instead of everyone just assuming the old fixed
+  // DB_DURATION_MS -- this is what actually makes a slow/fast release land here feeling slow/
+  // fast too, reconstructed using THIS device's own screen size (dbStartFireball already does
+  // that scaling, unchanged). Falls back to the old fixed default if it's ever missing --
+  // the CYD firmware doesn't send this field (that port is separate, untouched work), so its
+  // throws keep behaving exactly as they always have.
+  const baseDuration = (typeof t.durMs === 'number' && t.durMs > 0) ? t.durMs : DB_DURATION_MS;
   const elapsed = duelServerNow() - t.ts;
-  const remaining = fromCyd ? DB_DURATION_MS : Math.max(120, DB_DURATION_MS - elapsed);
+  const remaining = fromCyd ? baseDuration : Math.max(120, baseDuration - elapsed);
   dbStartFireball(recvDir, realCross, remaining);
   duelIncoming = { active:true, caught:false, belly: t.belly === true };
   dbgLog('duelIncoming: elapsed=' + Math.round(elapsed) + 'ms remaining=' + Math.round(remaining) + 'ms' + (t.belly ? ' [BELLY]' : ''));
@@ -1558,6 +1583,7 @@ function duelTryCatch(now, x, y, pointerId){
     duelHeld = true; duelHeldPointerId = pointerId; duelHeldFromServe = true;
     fireball.x = x; fireball.y = y;
     duelHeldStartX = x; duelHeldStartY = y; // where duelReleaseThrow() measures the throw drag from
+    duelHeldHistory = [{x, y, t: now}]; // fresh velocity window for THIS hold -- see its declaration comment
     duelHintUntil = 0; // dismiss the first-time hint the moment they actually act on it
     duelFlash('Picked up -- throw it!');
     return;
@@ -1577,6 +1603,7 @@ function duelTryCatch(now, x, y, pointerId){
   duelHeld = true; duelHeldPointerId = pointerId; duelHeldFromServe = false;
   fireball.x = x; fireball.y = y; // snap to the finger immediately, no lag on the catch itself
   duelHeldStartX = x; duelHeldStartY = y; // where duelReleaseThrow() measures the throw-back drag from
+  duelHeldHistory = [{x, y, t: now}]; // fresh velocity window for THIS hold -- see its declaration comment
   duelFlash('Caught!');
   duelSoundCatch();
   // Every successful catch counts toward the belly-mode trigger -- once I've caught
@@ -1628,18 +1655,53 @@ function duelComputeThrowDir(heldX, heldY, startX, startY){
        : fireball.vy > 0 ? 'up' : 'down';
 }
 
+// How fast was it ACTUALLY moving right before release -- see duelHeldHistory's declaration
+// comment. Returns a normalized screens/sec speed, clamped to [MIN,MAX], never the raw
+// instantaneous frame delta (too noisy/spiky on touch input -- a single jittery sample right
+// at release could read as a wild flick that wasn't really there). dir is the throw direction
+// already decided by duelComputeThrowDir() -- only the component of motion ALONG that axis
+// counts, same convention the rest of this throw-back logic already uses.
+function duelMeasureThrowSpeed(dir, heldX, heldY){
+  const now = performance.now();
+  const horiz = (dir === 'left' || dir === 'right');
+  const old = duelHeldHistory[0];
+  const dt = old ? (now - old.t) / 1000 : 0;
+  // Too little -- OR too much -- time/history to measure a real "just now" flick. Too little
+  // (an instant tap-catch-and-release) would divide by near-zero and spike. Too much matters
+  // for a different reason: pointermove only fires on actual movement, so holding the ball
+  // perfectly still for a while (exactly what belly mode's multi-second countdown-hold often
+  // looks like) leaves duelHeldHistory's oldest sample stale from the original catch, seconds
+  // ago -- treating THAT as "how fast was this just released" would read as an extremely slow
+  // drag that was never really a deliberate throw speed at all. Either way, fall back to the
+  // old, familiar middle-of-the-road feel rather than guess from data that isn't actually
+  // "just now" motion.
+  if (!old || dt < 0.04 || dt > 0.5) return DUEL_MID_NORM_SPEED;
+  const axisDelta = horiz ? (heldX - old.x) : (heldY - old.y);
+  const rawPxPerSec = Math.abs(axisDelta) / dt;
+  const norm = rawPxPerSec / (horiz ? W : H); // screens/sec -- see duelHeldHistory's comment on why normalized, not raw px
+  return Math.max(DUEL_MIN_NORM_SPEED, Math.min(DUEL_MAX_NORM_SPEED, norm));
+}
+
 function duelReleaseThrow(){
   duelHeld = false; duelHeldPointerId = null;
   if (!fireball) return;
   const heldX = fireball.x, heldY = fireball.y;
   const throwBackDir = duelComputeThrowDir(heldX, heldY, duelHeldStartX, duelHeldStartY);
+  // The actual speed change: normSpeed (screens/sec) becomes an effective per-throw duration-
+  // to-cross-one-screen-dimension, replacing the old flat DB_DURATION_MS everywhere below --
+  // same formula/model as before (reach the edge in this many ms from wherever it was
+  // released), just no longer a constant. A fast flick -> small duration -> visibly quick.
+  // A careless slow let-go -> large duration -> visibly slow. This exact duration is also what
+  // gets sent below, so the receiver reconstructs the same felt speed on ITS OWN screen size.
+  const normSpeed = duelMeasureThrowSpeed(throwBackDir, heldX, heldY);
+  const effDurationMs = 1000 / normSpeed;
   const pad = 40;
   let distToEdge;
   if (throwBackDir==='left') distToEdge = heldX + pad;
   else if (throwBackDir==='right') distToEdge = (W - heldX) + pad;
   else if (throwBackDir==='up') distToEdge = heldY + pad;
   else distToEdge = (H - heldY) + pad;
-  const speed = Math.max(1, distToEdge) * 16.7 / DB_DURATION_MS;
+  const speed = Math.max(1, distToEdge) * 16.7 / effDurationMs;
   let vx=0, vy=0;
   if (throwBackDir==='left') vx=-speed; else if (throwBackDir==='right') vx=speed;
   else if (throwBackDir==='up') vy=-speed; else vy=speed;
@@ -1654,7 +1716,7 @@ function duelReleaseThrow(){
   // duelBellyActiveThrow is set true for exactly the one auto-fired call at the end of a belly
   // countdown (see duelBellyTick) -- flag that throw so the receiver's duelHandleIncomingThrow
   // knows to switch this ball over to hole-only catching instead of the normal tap.
-  const body = { dir: throwBackDir, cross, from: DB_CLIENT_ID, ts: {'.sv':'timestamp'} };
+  const body = { dir: throwBackDir, cross, durMs: Math.round(effDurationMs), from: DB_CLIENT_ID, ts: {'.sv':'timestamp'} };
   if (duelBellyActiveThrow) body.belly = true;
   duelPutThrowBody(url + '/rooms/' + duelRoom + '/throws/current.json', body);
 }
@@ -2060,6 +2122,12 @@ canvas.addEventListener('pointermove', (e)=>{
   if (duelHeld && e.pointerId === duelHeldPointerId && fireball){
     fireball.x = e.clientX; fireball.y = e.clientY; // the ball just follows this finger around
     duelSendHoldPosition(fireball.x, fireball.y); // let the opponent see it moving too -- see its own comment
+    // Rolling recent-motion window for gesture-driven throw speed -- see its declaration
+    // comment. Only the last DUEL_HOLD_HISTORY_MS matters (how fast you're moving it RIGHT
+    // NOW), so older samples from earlier in a long feint/hold are dropped every time.
+    const nowT = performance.now();
+    duelHeldHistory.push({ x: fireball.x, y: fireball.y, t: nowT });
+    while (duelHeldHistory.length > 1 && nowT - duelHeldHistory[0].t > DUEL_HOLD_HISTORY_MS) duelHeldHistory.shift();
   }
   if (pointers.has(e.pointerId)) pointers.set(e.pointerId, { x:e.clientX, y:e.clientY });
 
