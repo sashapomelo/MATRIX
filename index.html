@@ -634,7 +634,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v63';
+const DUEL_BUILD = 'v64';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
@@ -1004,6 +1004,15 @@ const DUEL_MID_NORM_SPEED = 1000 / DB_DURATION_MS; // screens/sec that reproduce
 // is still there but gentle, not extreme either direction.
 const DUEL_MIN_NORM_SPEED = DUEL_MID_NORM_SPEED * 0.75; // a careless/slow let-go -- noticeably lazier than normal, not a full stop
 const DUEL_MAX_NORM_SPEED = DUEL_MID_NORM_SPEED * 1.3;  // a real flick -- noticeably snappier than normal, nowhere near the old 2.5x
+// Belly-mode ramp: the longer an unbroken rally runs (duelMyCatchCount, see its declaration
+// below), the higher the TOP of the speed range is allowed to go for THIS player's own
+// throw-backs -- it only raises the ceiling a real flick can reach, it never touches
+// DUEL_MIN_NORM_SPEED or the DUEL_MID_NORM_SPEED fallback, so a careless/slow release still
+// flies slow no matter how deep into the rally it is (same rule the user asked to keep from
+// the original speed-vs-screen-size discussion). Exponential on purpose so it's barely
+// noticeable early in a rally and ramps up more sharply right as Belly mode approaches.
+const DUEL_BELLY_RAMP_PER_CATCH = 1.12; // ceiling multiplier compounded once per successful catch in the current rally
+const DUEL_BELLY_RAMP_CAP = 2.0;        // safety limit on how far the ramp can push the ceiling, relative to DUEL_MAX_NORM_SPEED
 let duelHeldHistory = []; // rolling {x,y,t} samples while a ball is held, newest last -- reset fresh on every new catch/pickup
 
 /* ---- live "ball being held/moved" preview, shown on the OPPONENT's screen ---------------
@@ -1681,12 +1690,19 @@ function duelMeasureThrowSpeed(dir, heldX, heldY){
   // ago -- treating THAT as "how fast was this just released" would read as an extremely slow
   // drag that was never really a deliberate throw speed at all. Either way, fall back to the
   // old, familiar middle-of-the-road feel rather than guess from data that isn't actually
-  // "just now" motion.
+  // "just now" motion -- deliberately NOT ramped, so an ambiguous/careless release stays calm
+  // no matter how long the rally has been going.
   if (!old || dt < 0.04 || dt > 0.5) return DUEL_MID_NORM_SPEED;
   const axisDelta = horiz ? (heldX - old.x) : (heldY - old.y);
   const rawPxPerSec = Math.abs(axisDelta) / dt;
   const norm = rawPxPerSec / (horiz ? W : H); // screens/sec -- see duelHeldHistory's comment on why normalized, not raw px
-  return Math.max(DUEL_MIN_NORM_SPEED, Math.min(DUEL_MAX_NORM_SPEED, norm));
+  // Belly-mode ramp: raise only the TOP of the allowed range based on how many catches deep
+  // into the current unbroken rally this player already is (duelMyCatchCount) -- a real flick
+  // can go faster the longer the rally runs, but the floor never moves, so a genuinely careless
+  // throw is never forced to be fast just because the rally is long.
+  const rampMult = Math.min(DUEL_BELLY_RAMP_CAP, Math.pow(DUEL_BELLY_RAMP_PER_CATCH, duelMyCatchCount));
+  const effMaxSpeed = DUEL_MAX_NORM_SPEED * rampMult;
+  return Math.max(DUEL_MIN_NORM_SPEED, Math.min(effMaxSpeed, norm));
 }
 
 function duelReleaseThrow(){
