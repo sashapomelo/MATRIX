@@ -634,7 +634,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v64';
+const DUEL_BUILD = 'v65';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
@@ -1341,11 +1341,34 @@ function duelDisconnect(){
   duelHeld = false; duelHeldPointerId = null; duelHeldFromServe = false;
 }
 
+// Force-resets BOTH scoreA.json and scoreB.json in Firebase to 0, regardless of role and
+// regardless of whether anyone else is currently connected to this room. Closes a real bug:
+// rejoining a room whose previous match already ended left that match's FINAL score sitting in
+// Firebase forever, because duelRematch()'s reset only ever gets applied by a device that's
+// actually listening at the moment it's broadcast -- a player who'd already left and comes back
+// later never sees it. That player's own local scoreA/scoreB gets force-reset to 0 a few lines
+// below regardless (joining a room has always meant "treat this as a fresh match," even before
+// this fix) -- but their fresh scoreA/scoreB EventSource listeners then immediately pulled in
+// whatever STALE number was still sitting at the field, silently overwriting that local 0 a
+// moment later. The two devices end up computing a DIFFERENT (scoreA+scoreB) total for what they
+// both think is the same brand new match -- and since duelCurrentServer() is just a parity check
+// on that total, they disagree on whose turn it even is. That's exactly the "both players get a
+// fireball at once, the match ends immediately, then the NEXT match can't start at all because
+// both think it's the other one's turn" bug. Writing fresh 0s here, every time a room is
+// (re)joined, means no match's leftover score can ever resurface this way again.
+function duelResetRemoteScores(url){
+  duelPutWithRetry(url + '/rooms/' + duelRoom + '/scoreA.json', 0, 'scoreA reset');
+  duelPutWithRetry(url + '/rooms/' + duelRoom + '/scoreB.json', 0, 'scoreB reset');
+}
 function duelStartHost(){
   if (dragonBallMode) dbSetArmed(false); // mutual exclusion -- see dbSetArmed()
   duelRoom = duelGenRoomCode(); duelRole = 'host';
   duelScoreA = 0; duelScoreB = 0; duelMyHitsTaken = 0;
   history.replaceState(null, '', '?room=' + duelRoom);
+  // Brand new random room code, so there's normally nothing stale to clobber here -- but it
+  // costs nothing to be sure, see duelResetRemoteScores()'s comment.
+  const hostUrl = dbFirebaseUrl();
+  if (hostUrl) duelResetRemoteScores(hostUrl);
   duelConnect();
   duelRenderRoom();
 }
@@ -1354,6 +1377,11 @@ function duelJoinAsGuest(code){
   duelRoom = code; duelRole = 'guest';
   duelScoreA = 0; duelScoreB = 0; duelMyHitsTaken = 0;
   history.replaceState(null, '', '?room=' + duelRoom);
+  // The actual fix for the rejoin-with-stale-score bug -- see duelResetRemoteScores()'s comment.
+  // This is the path that matters: reusing an existing room code (a link, or typing the same
+  // code back in) is exactly how a player who left mid-session comes back.
+  const joinUrl = dbFirebaseUrl();
+  if (joinUrl) duelResetRemoteScores(joinUrl);
   duelConnect();
   duelRenderRoom();
 }
