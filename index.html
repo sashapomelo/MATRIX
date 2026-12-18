@@ -634,7 +634,7 @@ function dbFirebaseUrl(){
 // showing "MISSED TIMING" log lines, a message that had already been deleted from the source two
 // versions earlier. Safari had simply served a cached copy of the old page instead of fetching the
 // new one. Check this tag first whenever behavior doesn't match the current code.
-const DUEL_BUILD = 'v62';
+const DUEL_BUILD = 'v63';
 console.log('[matrix-duel] build ' + DUEL_BUILD);
 document.title = 'Talking to the Matrix (' + DUEL_BUILD + ')';
 // One random id per page load/tab, so a device never reacts to the throw it just sent itself
@@ -995,8 +995,15 @@ let duelHeldStartX = 0, duelHeldStartY = 0; // where the catch happened -- duelR
    screen size rather than both sides just assuming a shared fixed duration like before. */
 const DUEL_HOLD_HISTORY_MS = 140; // how far back to look for "how fast were you actually moving it", not the whole hold
 const DUEL_MID_NORM_SPEED = 1000 / DB_DURATION_MS; // screens/sec that reproduces today's old fixed-duration feel, as a sane middle reference
-const DUEL_MIN_NORM_SPEED = DUEL_MID_NORM_SPEED * 0.4;  // a careless/slow let-go -- noticeably lazy, not a full stop
-const DUEL_MAX_NORM_SPEED = DUEL_MID_NORM_SPEED * 2.5;  // a real flick -- noticeably snappy, not yet the belly-mode escalation (future work)
+// First pass at these (0.4x-2.5x) turned out way too wide -- an ordinary real-world flick,
+// measured over just ~100ms, computes out to a far higher "screens/sec" number than its
+// comfortable, in-person "duration to cross the WHOLE screen" feel would suggest, so almost
+// every throw was landing at or near the top of that range regardless of how deliberate it
+// actually felt -- "unpredictable, impossible to catch, unapologetically fast" per on-device
+// testing. Narrowed way down around the middle so the swing between careless and deliberate
+// is still there but gentle, not extreme either direction.
+const DUEL_MIN_NORM_SPEED = DUEL_MID_NORM_SPEED * 0.75; // a careless/slow let-go -- noticeably lazier than normal, not a full stop
+const DUEL_MAX_NORM_SPEED = DUEL_MID_NORM_SPEED * 1.3;  // a real flick -- noticeably snappier than normal, nowhere near the old 2.5x
 let duelHeldHistory = []; // rolling {x,y,t} samples while a ball is held, newest last -- reset fresh on every new catch/pickup
 
 /* ---- live "ball being held/moved" preview, shown on the OPPONENT's screen ---------------
